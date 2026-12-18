@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from typing import Any, Literal
@@ -22,6 +23,70 @@ logger = logging.getLogger(__name__)
 
 # mapping of split by character, 'function' and 'sentence' don't split by character
 _CHARACTER_SPLIT_BY_MAPPING = {"page": "\f", "passage": "\n\n", "period": ".", "word": " ", "line": "\n"}
+
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_TABLE_DELIM_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$")
+
+
+def _find_protected_spans(text: str) -> list[tuple[int, int]]:
+    """
+    Finds the character spans of markdown fenced code blocks and tables.
+
+    Each span covers whole lines, including the trailing newline of its last line. An unclosed fence runs to the
+    end of the text.
+    """
+    lines = text.splitlines(keepends=True)
+    offsets = []
+    pos = 0
+    for line in lines:
+        offsets.append(pos)
+        pos += len(line)
+    offsets.append(pos)
+
+    spans: list[tuple[int, int]] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        fence = _FENCE_RE.match(line)
+        if fence:
+            marker = fence.group(1)
+            j = i + 1
+            while j < len(lines):
+                stripped = lines[j].strip()
+                if (
+                    _FENCE_RE.match(lines[j])
+                    and stripped.startswith(marker[0] * len(marker))
+                    and set(stripped) == {marker[0]}
+                ):
+                    break
+                j += 1
+            end_line = min(j, len(lines) - 1)
+            spans.append((offsets[i], offsets[end_line + 1]))
+            i = end_line + 1
+            continue
+        if "|" in line and i + 1 < len(lines) and _TABLE_DELIM_RE.match(lines[i + 1].rstrip("\r\n")):
+            j = i + 2
+            while j < len(lines) and lines[j].strip() and "|" in lines[j]:
+                j += 1
+            spans.append((offsets[i], offsets[j]))
+            i = j
+            continue
+        i += 1
+    return spans
+
+
+def _split_keep_delimiter(text: str, split_at: str, *, drop_trailing_empty: bool) -> list[str]:
+    """
+    Splits text by the delimiter, keeping the delimiter at the end of each unit.
+
+    When `drop_trailing_empty` is True, the empty unit that results from text ending with the delimiter is removed.
+    """
+    units = text.split(split_at)
+    for i in range(len(units) - 1):
+        units[i] += split_at
+    if drop_trailing_empty and units and units[-1] == "":
+        units.pop()
+    return units
 
 
 @component
@@ -322,13 +387,47 @@ class DocumentSplitter:
 
     def _split_by_character(self, doc: Document) -> list[Document]:
         split_at = _CHARACTER_SPLIT_BY_MAPPING[self.split_by]
-        units = doc.content.split(split_at)  # type: ignore[union-attr]
-        # Add the delimiter back to all units except the last one
-        for i in range(len(units) - 1):
-            units[i] += split_at
-        text_splits, splits_pages, splits_start_idxs = self._concatenate_units(
-            units, self.split_length, self.split_overlap, self.split_threshold
-        )
+        content: str = doc.content  # type: ignore[assignment]
+        protected = _find_protected_spans(content)
+        if not protected:
+            units = content.split(split_at)
+            # Add the delimiter back to all units except the last one
+            for i in range(len(units) - 1):
+                units[i] += split_at
+            text_splits, splits_pages, splits_start_idxs = self._concatenate_units(
+                units, self.split_length, self.split_overlap, self.split_threshold
+            )
+        else:
+            # Fenced code blocks and tables are kept whole as single units; only prose is split.
+            # A protected unit weighs as many split units as it really contains, so the chunk limit is respected
+            # around it and an oversized block ends up alone in its own chunk.
+            units = []
+            weights = []
+            pos = 0
+            for start, end in protected:
+                if start > pos:
+                    prose = _split_keep_delimiter(content[pos:start], split_at, drop_trailing_empty=True)
+                    units.extend(prose)
+                    weights.extend([1] * len(prose))
+                block_units = _split_keep_delimiter(content[start:end], split_at, drop_trailing_empty=True)
+                block_weight = max(1, len(block_units))
+                # absorb blank lines directly following the block so they don't form whitespace-only chunks
+                while end < len(content):
+                    nl = content.find("\n", end)
+                    line_end = len(content) if nl == -1 else nl + 1
+                    if content[end:line_end].strip():
+                        break
+                    end = line_end
+                    if nl == -1:
+                        break
+                units.append(content[start:end])
+                weights.append(block_weight)
+                pos = end
+            if pos < len(content):
+                prose = _split_keep_delimiter(content[pos:], split_at, drop_trailing_empty=False)
+                units.extend(prose)
+                weights.extend([1] * len(prose))
+            text_splits, splits_pages, splits_start_idxs = self._concatenate_weighted_units(units, weights)
         metadata = deepcopy(doc.meta)
         metadata["source_id"] = doc.id
         return self._create_docs_from_splits(
@@ -379,6 +478,68 @@ class DocumentSplitter:
         return self._create_docs_from_splits(
             text_splits=text_splits, splits_pages=splits_pages, splits_start_idxs=splits_start_idxs, meta=metadata
         )
+
+    def _concatenate_weighted_units(
+        self, units: list[str], weights: list[int]
+    ) -> tuple[list[str], list[int], list[int]]:
+        """
+        Greedily packs units into chunks whose total weight stays within `split_length`.
+
+        A unit heavier than `split_length` (a protected code block or table) is placed alone in its own chunk.
+        Overlap and threshold merging work on weights and never add prose to a chunk that is already oversized.
+        """
+        split_length, split_overlap, split_threshold = self.split_length, self.split_overlap, self.split_threshold
+        offsets = [0]
+        for unit in units:
+            offsets.append(offsets[-1] + len(unit))
+
+        text_splits: list[str] = []
+        splits_pages: list[int] = []
+        splits_start_idxs: list[int] = []
+        chunk_bounds: list[tuple[int, int]] = []
+        chunk_weights: list[int] = []
+        full_text = "".join(units)
+
+        i = 0
+        n = len(units)
+        while i < n:
+            start = i
+            overlap_weight = 0
+            if chunk_bounds and split_overlap > 0:
+                prev_start = chunk_bounds[-1][0]
+                while start - 1 >= prev_start and overlap_weight + weights[start - 1] <= split_overlap:
+                    start -= 1
+                    overlap_weight += weights[start]
+                # never let overlapping units push the next unit over the limit
+                while start < i and overlap_weight + weights[i] > split_length:
+                    overlap_weight -= weights[start]
+                    start += 1
+            total = overlap_weight
+            j = i
+            while j < n and (j == i or total + weights[j] <= split_length):
+                total += weights[j]
+                j += 1
+
+            new_text = "".join(units[i:j])
+            if (
+                chunk_bounds
+                and total < split_threshold
+                and chunk_weights[-1] <= split_length
+            ):
+                text_splits[-1] += new_text
+                chunk_bounds[-1] = (chunk_bounds[-1][0], j)
+                chunk_weights[-1] += sum(weights[i:j])
+            elif chunk_bounds and split_overlap > 0 and not new_text:
+                pass
+            elif not self.skip_empty_documents or "".join(units[start:j]):
+                text_splits.append("".join(units[start:j]))
+                splits_start_idxs.append(offsets[start])
+                splits_pages.append(1 + full_text.count("\f", 0, offsets[start]))
+                chunk_bounds.append((start, j))
+                chunk_weights.append(total)
+            i = j
+
+        return text_splits, splits_pages, splits_start_idxs
 
     def _concatenate_units(
         self, elements: list[str], split_length: int, split_overlap: int, split_threshold: int
