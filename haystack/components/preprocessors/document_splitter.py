@@ -593,7 +593,10 @@ class DocumentSplitter:
             processed_units = current_units[: split_length - split_overlap]
             cur_start_idx += len("".join(processed_units))
 
-            num_page_breaks = sum(processed_unit.count("\f") for processed_unit in processed_units)
+            if self.split_by == "page":
+                num_page_breaks = len(processed_units)
+            else:
+                num_page_breaks = sum(processed_unit.count("\f") for processed_unit in processed_units)
 
             cur_page += num_page_breaks
 
