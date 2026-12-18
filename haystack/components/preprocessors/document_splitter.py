@@ -415,8 +415,6 @@ class DocumentSplitter:
                     line_end = len(content) if nl == -1 else nl + 1
                     if content[end:line_end].strip():
                         break
-                    if nl == -1 and any(s_ > end for s_, _ in protected if s_ >= end):
-                        break
                     end = line_end
                     if nl == -1:
                         break
@@ -504,16 +502,17 @@ class DocumentSplitter:
         n = len(units)
         while i < n:
             start = i
+            overlap_weight = 0
             if chunk_bounds and split_overlap > 0:
                 prev_start = chunk_bounds[-1][0]
-                overlap_weight = 0
                 while start - 1 >= prev_start and overlap_weight + weights[start - 1] <= split_overlap:
                     start -= 1
                     overlap_weight += weights[start]
                 # never let overlapping units push the next unit over the limit
-                while start < i and sum(weights[start:i]) + weights[i] > split_length:
+                while start < i and overlap_weight + weights[i] > split_length:
+                    overlap_weight -= weights[start]
                     start += 1
-            total = sum(weights[start:i])
+            total = overlap_weight
             j = i
             while j < n and (j == i or total + weights[j] <= split_length):
                 total += weights[j]
