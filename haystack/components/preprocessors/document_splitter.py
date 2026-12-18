@@ -75,9 +75,11 @@ def _find_protected_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _split_keep_delimiter(text: str, split_at: str, drop_trailing_empty: bool) -> list[str]:
+def _split_keep_delimiter(text: str, split_at: str, *, drop_trailing_empty: bool) -> list[str]:
     """
     Splits text by the delimiter, keeping the delimiter at the end of each unit.
+
+    When `drop_trailing_empty` is True, the empty unit that results from text ending with the delimiter is removed.
     """
     units = text.split(split_at)
     for i in range(len(units) - 1):
