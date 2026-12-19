@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import builtins
 import inspect
 from collections.abc import Callable
 from typing import Any
@@ -23,6 +24,42 @@ from haystack.utils.type_serialization import thread_safe_import
 
 logger = logging.getLogger(__name__)
 
+_BUILTIN_METHOD_TYPES = (
+    type(str.upper),  # method_descriptor
+    type(dict.__dict__["fromkeys"]),  # classmethod_descriptor
+    type(len),  # builtin_function_or_method
+)
+
+
+def _unbound_builtin_method_owner(callable_handle: Callable) -> type | None:
+    """
+    Return the owning class of an unbound, non-dunder method implemented in C (e.g. `str.upper`).
+
+    Returns None for anything else, including bound methods (`"abc".upper`), dunder methods and
+    plain Python functions.
+    """
+    if not isinstance(callable_handle, _BUILTIN_METHOD_TYPES):
+        return None
+    name = getattr(callable_handle, "__name__", "")
+    if not name or (name.startswith("__") and name.endswith("__")):
+        return None
+    owner = getattr(callable_handle, "__objclass__", None)
+    if owner is None:
+        bound_to = getattr(callable_handle, "__self__", None)
+        if isinstance(bound_to, type):
+            owner = bound_to
+        elif bound_to is None and getattr(callable_handle, "__module__", None) is None:
+            # e.g. static builtin methods like `str.maketrans` carry no owner reference
+            qualname = getattr(callable_handle, "__qualname__", "")
+            head, _, rest = qualname.rpartition(".")
+            if head and "." not in head and rest == name:
+                candidate = getattr(builtins, head, None)
+                if isinstance(candidate, type):
+                    owner = candidate
+    if not isinstance(owner, type) or getattr(owner, name, None) is None:
+        return None
+    return owner
+
 
 def serialize_callable(callable_handle: Callable) -> str:
     """
@@ -31,6 +68,10 @@ def serialize_callable(callable_handle: Callable) -> str:
     :param callable_handle: The callable to serialize
     :return: The full path of the callable
     """
+    builtin_owner = _unbound_builtin_method_owner(callable_handle)
+    if builtin_owner is not None:
+        return f"{builtin_owner.__module__}.{builtin_owner.__qualname__}.{callable_handle.__name__}"
+
     try:
         full_arg_spec = inspect.getfullargspec(callable_handle)
         is_instance_method = bool(full_arg_spec.args and full_arg_spec.args[0] == "self")
