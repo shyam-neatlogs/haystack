@@ -24,7 +24,7 @@ from haystack.utils.type_serialization import thread_safe_import
 
 logger = logging.getLogger(__name__)
 
-_BUILTIN_METHOD_TYPES = (
+_C_CALLABLE_TYPES = (
     type(str.upper),  # method_descriptor
     type(dict.__dict__["fromkeys"]),  # classmethod_descriptor
     type(len),  # builtin_function_or_method
@@ -37,8 +37,12 @@ def _unbound_builtin_method_owner(callable_handle: Callable) -> type | None:
 
     Returns None for anything else, including bound methods (`"abc".upper`), dunder methods and
     plain Python functions.
+
+    Example:
+        `_unbound_builtin_method_owner(str.upper)` returns `str`, while
+        `_unbound_builtin_method_owner("abc".upper)` returns `None`.
     """
-    if not isinstance(callable_handle, _BUILTIN_METHOD_TYPES):
+    if not isinstance(callable_handle, _C_CALLABLE_TYPES):
         return None
     name = getattr(callable_handle, "__name__", "")
     if not name or (name.startswith("__") and name.endswith("__")):
